@@ -1,12 +1,15 @@
 // Pure pixel-art engine: no DOM. Works on {data: Uint8ClampedArray RGBA, width, height}.
 // Pipeline: area-downscale (linear light) -> OKLab -> edge-preserving smooth -> levels
-//           -> palette (k-means or preset) -> pair-mix ordered dither -> palette indices.
+//           -> atmosphere (if a depth map is given) -> palette (k-means or preset)
+//           -> pair-mix ordered dither -> despeckle -> palette indices.
 
 export const STYLES = {
   // First reference set: few colours, crisp 2-colour checker dithering.
-  print:     { longSide: 200, autoColors: 7,  smooth: 1, ditherSpread: 1.4, pairPenalty: 0.6, sat: 0.85 },
+  print:     { longSide: 200, autoColors: 7,  smooth: 1, ditherSpread: 1.4, pairPenalty: 0.6, sat: 0.85,
+               atmo: { haze: 0.3, desat: 0.15, cool: 0.015, flatten: 0.5 } },
   // Trailer: richer palette, flat painterly clusters, dither only in narrow transitions.
-  painterly: { longSide: 320, autoColors: 24, smooth: 1, ditherSpread: 2.0, pairPenalty: 1.0, sat: 0.85 },
+  painterly: { longSide: 320, autoColors: 24, smooth: 1, ditherSpread: 2.0, pairPenalty: 1.0, sat: 0.85,
+               atmo: { haze: 0.35, desat: 0.15, cool: 0.02, flatten: 0.8 } },
 };
 
 // ---------- colour ----------
@@ -122,6 +125,49 @@ export function levels(lab, lo, hi, sat, amount = 1) {
   return out;
 }
 
+// ---------- depth ----------
+// depth: {data, width, height}, larger value = nearer (Depth Anything's inverse-depth output).
+// Returns "farness" per target pixel in 0 (nearest) .. 1 (farthest), robust to outliers.
+export function resampleDepth(depth, w, h) {
+  const { data, width: sw, height: sh } = depth;
+  const far = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.floor((y * sh) / h), y1 = Math.max(y0 + 1, Math.floor(((y + 1) * sh) / h));
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.floor((x * sw) / w), x1 = Math.max(x0 + 1, Math.floor(((x + 1) * sw) / w));
+      let sum = 0, n = 0;
+      for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { sum += data[yy * sw + xx]; n++; }
+      far[y * w + x] = sum / n;
+    }
+  }
+  const sorted = far.slice().sort();
+  const lo = sorted[Math.floor(0.02 * (sorted.length - 1))], hi = sorted[Math.floor(0.98 * (sorted.length - 1))];
+  const span = Math.max(1e-6, hi - lo);
+  for (let i = 0; i < far.length; i++) far[i] = 1 - Math.min(1, Math.max(0, (far[i] - lo) / span));
+  return far;
+}
+
+const smoothstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+// Aerial perspective: distant land fades toward the colour of the farthest region (sky/fog),
+// loses some chroma and drifts cool (blue-violet), like the trailer's misty backgrounds.
+// The far plateau itself (usually sky) is left alone so sunsets keep their colour.
+export function atmosphere(lab, far, { haze, desat, cool }) {
+  const thr = far.slice().sort()[Math.floor(0.9 * (far.length - 1))];
+  let hL = 0, hA = 0, hB = 0, n = 0;
+  for (let i = 0; i < far.length; i++) if (far[i] >= thr) { hL += lab[i * 3]; hA += lab[i * 3 + 1]; hB += lab[i * 3 + 2]; n++; }
+  hL /= n; hA /= n; hB /= n;
+  const out = new Float32Array(lab.length);
+  for (let i = 0; i < far.length; i++) {
+    const f = smoothstep(0.5, 0.97, far[i]) * (1 - smoothstep(0.93, 0.99, far[i]));
+    const k = i * 3, m = haze * f, c = 1 - desat * f;
+    out[k] = lab[k] + m * (hL - lab[k]);
+    out[k + 1] = (lab[k + 1] + m * (hA - lab[k + 1])) * c + 0.3 * cool * f;
+    out[k + 2] = (lab[k + 2] + m * (hB - lab[k + 2])) * c - cool * f;
+  }
+  return out;
+}
+
 // ---------- palette ----------
 function rng(seed) {
   return () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t ^= t + Math.imul(t ^ (t >>> 7), 61 | t); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
@@ -164,7 +210,7 @@ const BAYER4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map((v) =>
 // Each pixel is approximated as a mix of the best PAIR of palette colours (penalising
 // pairs far apart), then the mix ratio picks one of the pair via a Bayer threshold.
 // This gives the clean two-tone checker/dot patterns of hand-made pixel art.
-export function ditherToPalette(lab, w, h, pal, { spread, pairPenalty, chromaWeight = 1 }) {
+export function ditherToPalette(lab, w, h, pal, { spread, pairPenalty, chromaWeight = 1, spreadMap = null }) {
   const P = pal.map(([L, a, b]) => [L, a * chromaWeight, b * chromaWeight]);
   const pairs = [];
   for (let i = 0; i < P.length; i++) {
@@ -192,7 +238,8 @@ export function ditherToPalette(lab, w, h, pal, { spread, pairPenalty, chromaWei
           + pen * t * (1 - t);
         if (e < bestErr) { bestErr = e; bi = i; bj = j; bt = t; }
       }
-      const t = Math.min(1, Math.max(0, (bt - 0.5) * spread + 0.5));
+      const sp = spreadMap ? spread * spreadMap[y * w + x] : spread;
+      const t = Math.min(1, Math.max(0, (bt - 0.5) * sp + 0.5));
       out[y * w + x] = t > BAYER4[(y & 3) * 4 + (x & 3)] ? bj : bi;
     }
   }
@@ -200,20 +247,30 @@ export function ditherToPalette(lab, w, h, pal, { spread, pairPenalty, chromaWei
 }
 
 // ---------- top level ----------
-// opts: { style: 'print'|'painterly', palette: null (auto) | ['#hex', ...] }
+// opts: { style: 'print'|'painterly', palette: null (auto) | ['#hex', ...],
+//         depth: null | {data, width, height} (larger = nearer) }
 // returns { width, height, indices: Uint8Array, palette: ['#hex', ...] }
-export function pixelate(img, { style = 'print', palette = null } = {}) {
+export function pixelate(img, { style = 'print', palette = null, depth = null } = {}) {
   const S = STYLES[style];
   const [w, h] = targetSize(img.width, img.height, S.longSide);
-  let lab = kuwahara(downscaleToLab(img, w, h), w, h, S.smooth);
+  const base = downscaleToLab(img, w, h);
+  const far = depth && resampleDepth(depth, w, h);
+  let lab = kuwahara(base, w, h, S.smooth);
+  if (far) {
+    // Distant areas get simplified harder: blend toward a wider Kuwahara by farness.
+    const flat = kuwahara(base, w, h, S.smooth + 1);
+    for (let i = 0; i < lab.length; i++) lab[i] += far[(i / 3) | 0] * (flat[i] - lab[i]);
+  }
 
   let palLab;
   if (palette) {
     palLab = palette.map(hexToLab);
     const Ls = palLab.map((c) => c[0]);
     lab = levels(lab, Math.min(...Ls), Math.max(...Ls), S.sat);
+    if (far) lab = atmosphere(lab, far, S.atmo);
   } else {
     lab = levels(lab, 0.18, 0.95, S.sat, 0.35); // gentle: keep the photo's mood, deepen shadows a bit
+    if (far) lab = atmosphere(lab, far, S.atmo); // before k-means so the palette gets haze tones
     // Cluster with hue weighted up, so small accent colours (blue hills, red leaves) survive.
     const CW = 2.5, weighted = lab.map((v, i) => (i % 3 ? v * CW : v));
     palLab = kmeans(weighted, S.autoColors).map(([L, a, b]) => [L, a / CW, b / CW]);
@@ -222,6 +279,7 @@ export function pixelate(img, { style = 'print', palette = null } = {}) {
     spread: S.ditherSpread,
     pairPenalty: S.pairPenalty,
     chromaWeight: palette ? 0.6 : 1, // presets: match tone first, hue second
+    spreadMap: far && far.map((f) => 1 + S.atmo.flatten * f), // less dither in the distance
   });
   return { width: w, height: h, indices: despeckle(indices, w, h), palette: palette ?? palLab.map(labToHex) };
 }
