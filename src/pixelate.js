@@ -6,10 +6,10 @@
 export const STYLES = {
   // First reference set: few colours, crisp 2-colour checker dithering.
   print:     { longSide: 200, autoColors: 7,  smooth: 1, ditherSpread: 1.4, pairPenalty: 0.6, sat: 0.85,
-               atmo: { haze: 0.3, desat: 0.3, cool: 0.02, flatten: 0.5 } },
+               atmo: { haze: 0.3, desat: 0.15, cool: 0.015, flatten: 0.5 } },
   // Trailer: richer palette, flat painterly clusters, dither only in narrow transitions.
   painterly: { longSide: 320, autoColors: 24, smooth: 1, ditherSpread: 2.0, pairPenalty: 1.0, sat: 0.85,
-               atmo: { haze: 0.4, desat: 0.35, cool: 0.025, flatten: 0.8 } },
+               atmo: { haze: 0.35, desat: 0.15, cool: 0.02, flatten: 0.8 } },
 };
 
 // ---------- colour ----------
@@ -149,8 +149,9 @@ export function resampleDepth(depth, w, h) {
 
 const smoothstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 
-// Aerial perspective: distant pixels fade toward the colour of the farthest region (sky/fog),
-// lose chroma and drift cool (blue-violet), like the trailer's misty backgrounds.
+// Aerial perspective: distant land fades toward the colour of the farthest region (sky/fog),
+// loses some chroma and drifts cool (blue-violet), like the trailer's misty backgrounds.
+// The far plateau itself (usually sky) is left alone so sunsets keep their colour.
 export function atmosphere(lab, far, { haze, desat, cool }) {
   const thr = far.slice().sort()[Math.floor(0.9 * (far.length - 1))];
   let hL = 0, hA = 0, hB = 0, n = 0;
@@ -158,7 +159,8 @@ export function atmosphere(lab, far, { haze, desat, cool }) {
   hL /= n; hA /= n; hB /= n;
   const out = new Float32Array(lab.length);
   for (let i = 0; i < far.length; i++) {
-    const f = smoothstep(0.5, 1, far[i]), k = i * 3, m = haze * f, c = 1 - desat * f;
+    const f = smoothstep(0.5, 0.97, far[i]) * (1 - smoothstep(0.93, 0.99, far[i]));
+    const k = i * 3, m = haze * f, c = 1 - desat * f;
     out[k] = lab[k] + m * (hL - lab[k]);
     out[k + 1] = (lab[k + 1] + m * (hA - lab[k + 1])) * c + 0.3 * cool * f;
     out[k + 2] = (lab[k + 2] + m * (hB - lab[k + 2])) * c - cool * f;
