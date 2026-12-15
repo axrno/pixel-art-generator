@@ -11,6 +11,7 @@
     color: var(--sky); background: var(--ink);
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; padding: 24px; max-width: 1400px; margin-inline: auto; }
   h1 { font-size: 18px; letter-spacing: .08em; text-transform: uppercase; margin: 0 0 20px; }
   h1 span { color: var(--mist); font-weight: normal; }
@@ -42,6 +43,9 @@
   #out { image-rendering: pixelated; width: 100%; height: auto; object-fit: contain; }
   .drop-hint { color: var(--mist); font-size: 14px; text-align: center; }
   body.dragging figure:first-child { border-color: var(--amber); }
+  button.mini { font-size: 11px; padding: 1px 6px; margin-left: 8px; border-width: 1px; }
+  button.mini[aria-pressed="true"] { background: var(--amber); color: var(--ink); }
+  #depthView { width: 100%; height: auto; }
   .downloads { display: flex; gap: 8px; margin-top: 12px; }
 </style>
 </head>
@@ -69,6 +73,12 @@
       <div class="swatches" id="swatches" aria-hidden="true"></div>
     </fieldset>
 
+    <fieldset>
+      <legend>4 · Depth</legend>
+      <label><input type="checkbox" id="useDepth" checked> Atmospheric depth <small>AI depth map, runs in your browser</small></label>
+      <small>status: <span id="depthStatus" aria-live="polite">waiting for an image</span></small>
+    </fieldset>
+
     <div class="actions">
       <button id="go" class="primary" disabled>Generate</button>
     </div>
@@ -76,8 +86,9 @@
 
   <div class="stage">
     <figure>
-      <figcaption><span>Original</span><span id="srcInfo"></span></figcaption>
+      <figcaption><span>Original <button id="showDepth" class="mini" aria-pressed="false" disabled>depth map</button></span><span id="srcInfo"></span></figcaption>
       <div id="srcBox"><p class="drop-hint">Choose or drop a photo to start.</p></div>
+      <canvas id="depthView" hidden aria-label="Estimated depth map, brighter is nearer"></canvas>
     </figure>
     <figure>
       <figcaption><span>Pixel art</span><span id="outInfo"></span></figcaption>
