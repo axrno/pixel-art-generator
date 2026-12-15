@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { hexToLab, labToHex, kmeans, ditherToPalette, pixelate, targetSize, toRGBA } from '../src/pixelate.js';
+import { hexToLab, labToHex, kmeans, ditherToPalette, pixelate, targetSize, toRGBA, resampleDepth, atmosphere } from '../src/pixelate.js';
 import { PRESETS } from '../src/palettes.js';
 
 const solid = (w, h, [r, g, b]) => {
@@ -43,5 +43,33 @@ test('pixelate end to end: only palette indices, right size', () => {
       assert.ok(Math.max(...r.indices) < r.palette.length);
       assert.equal(toRGBA(r).length, r.width * r.height * 4);
     }
+  }
+});
+
+// Depth map with a top-to-bottom ramp: top rows far (small values), bottom rows near.
+const rampDepth = (w, h) => ({ data: Uint8Array.from({ length: w * h }, (_, i) => Math.round((255 * Math.floor(i / w)) / (h - 1))), width: w, height: h });
+
+test('resampleDepth turns "larger = nearer" into farness 0..1', () => {
+  const far = resampleDepth(rampDepth(10, 50), 5, 5);
+  assert.ok(far[0] > 0.9, 'top row is far');
+  assert.ok(far[20] < 0.1, 'bottom row is near');
+  assert.ok(resampleDepth({ data: new Uint8Array(16).fill(7), width: 4, height: 4 }, 2, 2).every(Number.isFinite), 'flat depth gives no NaN');
+});
+
+test('atmosphere fades far pixels toward the haze colour and leaves near ones alone', () => {
+  const sky = hexToLab('#cedbf9'), ground = hexToLab('#769371');
+  const n = 20, lab = new Float32Array(n * 3), far = new Float32Array(n);
+  for (let i = 0; i < n; i++) { far[i] = i / (n - 1); lab.set(i === n - 1 ? sky : ground, i * 3); }
+  const out = atmosphere(lab, far, { haze: 0.5, desat: 0.4, cool: 0.04 });
+  assert.deepEqual(Array.from(out.subarray(0, 3)), Array.from(lab.subarray(0, 3)), 'nearest pixel unchanged');
+  const k = (n - 2) * 3; // far ground pixel moves toward sky lightness
+  assert.ok(Math.abs(out[k] - sky[0]) < Math.abs(lab[k] - sky[0]));
+});
+
+test('pixelate accepts a depth map of any size', () => {
+  const img = solid(640, 360, [90, 120, 80]);
+  for (const style of ['print', 'painterly']) {
+    const r = pixelate(img, { style, depth: rampDepth(64, 36) });
+    assert.ok(Math.max(...r.indices) < r.palette.length);
   }
 });
